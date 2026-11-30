@@ -12,6 +12,9 @@
 #include <zephyr/net/ethernet.h>
 #include <ethernet/eth_stats.h>
 #include "eth_renesas_ra_rmac.h"
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+#include "eth_renesas_ra_rmac_shaper.h"
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/net/phy.h>
 #include <zephyr/sys/util.h>
@@ -42,6 +45,12 @@ LOG_MODULE_REGISTER(eth_renesas_ra, CONFIG_ETHERNET_LOG_LEVEL);
 
 #define NET_BUF_TIMEOUT K_MSEC(100)
 #define RMAC_TX_TIMEOUT K_MSEC(1)
+
+/* ETHA TX queues, one per IPV, sharing 512 descriptors */
+#define ETH_ETHA_QUEUE_NUM BSP_FEATURE_ESWM_ETHA_IPV_QUEUE_NUM
+
+BUILD_ASSERT(ETH_BUF_SIZE >= RMAC_SEND_BUFFER_SIZE_WITH_CTRL_TAG,
+	     "TX buffers must hold the FSP send control tag");
 
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
 /* TX timestamp queue length, including the LINKFIX descriptor */
@@ -81,6 +90,8 @@ struct eth_renesas_ra_data {
 
 	K_KERNEL_STACK_MEMBER(rx_thread_stack, CONFIG_ETH_RENESAS_RA_RX_THREAD_STACK_SIZE);
 	struct k_sem rx_sem;
+	/* Serializes TX, one TX thread per traffic class can send */
+	struct k_mutex tx_lock;
 #if defined(CONFIG_ETH_RENESAS_RA_USE_HW_WRITEBACK)
 	struct k_sem tx_sem;
 #endif
@@ -91,11 +102,14 @@ struct eth_renesas_ra_data {
 	ether_cfg_t fsp_cfg;
 	ether_callback_args_t fsp_cb;
 	bool phy_link_up;
-	/* Serializes link changes and RX filter changes */
+	/* Serializes link changes, RX filter changes and shaper changes */
 	struct k_mutex link_lock;
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
 	rmac_timestamp_t rx_timestamp;
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+	struct eth_renesas_ra_shaper shaper;
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
 };
 
 struct eth_renesas_ra_config {
@@ -153,6 +167,25 @@ static void eth_renesas_ra_rx_filter_set(struct eth_renesas_ra_data *data)
 	rmac_configure_reception_filter(&data->fsp_ctrl);
 }
 
+static void eth_renesas_ra_etha_config(const struct device *dev, enum phy_link_speed speed)
+{
+	struct eth_renesas_ra_data *data = dev->data;
+	R_ETHA0_Type *etha = r_rmac_etha_reg(data->fsp_cfg.channel);
+
+	for (uint8_t q = 0U; q < ETH_ETHA_QUEUE_NUM; q++) {
+		/* Queue depths reset to 0, a frame for a full queue is dropped */
+		(&etha->EATDQDC0)[q] = CONFIG_ETH_RENESAS_RA_ETHA_QUEUE_DEPTH;
+		/* The largest frame the driver sends, TAS keeps gates open long enough for it */
+		(&etha->EATMFSC0)[q] = ETH_BUF_SIZE;
+	}
+
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+	eth_renesas_ra_shaper_link_config(&data->shaper, speed);
+#else
+	ARG_UNUSED(speed);
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
+}
+
 static void eth_renesas_ra_link_change(const struct device *dev, struct phy_link_state *state)
 {
 	struct eth_renesas_ra_data *data = dev->data;
@@ -165,6 +198,10 @@ static void eth_renesas_ra_link_change(const struct device *dev, struct phy_link
 			data->phy_link_up = false;
 
 			data->fsp_ctrl.link_establish_status = ETHER_LINK_ESTABLISH_STATUS_DOWN;
+
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+			eth_renesas_ra_shaper_link_down(&data->shaper);
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
 
 			net_eth_carrier_off(data->iface);
 		}
@@ -204,6 +241,8 @@ static void eth_renesas_ra_link_change(const struct device *dev, struct phy_link
 		((const struct eth_renesas_ra_config *)dev->config)->ptp_timer;
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
 
+	eth_renesas_ra_etha_config(dev, state->speed);
+
 	/* Change ETHA to operate mode */
 	r_rmac_phy_set_operation_mode(data->fsp_cfg.channel, RENESAS_RA_ETHA_DISABLE_MODE);
 	r_rmac_phy_set_operation_mode(data->fsp_cfg.channel, RENESAS_RA_ETHA_OPERATION_MODE);
@@ -217,6 +256,11 @@ static void eth_renesas_ra_link_change(const struct device *dev, struct phy_link
 		LOG_ERR("Link MAC failed, err=%d", fsp_err);
 		return;
 	}
+
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+	/* The shapers depend on the link speed */
+	eth_renesas_ra_shaper_link_up(&data->shaper);
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
 
 	net_eth_carrier_on(data->iface);
 	data->phy_link_up = true;
@@ -296,7 +340,7 @@ static void phy_type_setting(const struct device *dev)
 	}
 }
 
-static enum ethernet_hw_caps eth_renesas_ra_get_capabilities(const struct device *dev __unused,
+static enum ethernet_hw_caps eth_renesas_ra_get_capabilities(const struct device *dev,
 							     struct net_if *iface __unused)
 {
 	enum ethernet_hw_caps caps =
@@ -306,6 +350,12 @@ static enum ethernet_hw_caps eth_renesas_ra_get_capabilities(const struct device
 		caps |= ETHERNET_PROMISC_MODE;
 	}
 
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+	caps |= eth_renesas_ra_shaper_caps_get(&((struct eth_renesas_ra_data *)dev->data)->shaper);
+#else
+	ARG_UNUSED(dev);
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
+
 	return caps;
 }
 
@@ -314,6 +364,18 @@ static int eth_renesas_ra_set_config(const struct device *dev, struct net_if *if
 				     const struct ethernet_config *config)
 {
 	struct eth_renesas_ra_data *data = dev->data;
+
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+	int ret;
+
+	(void)k_mutex_lock(&data->link_lock, K_FOREVER);
+	ret = eth_renesas_ra_shaper_set_config(&data->shaper, type, config);
+	(void)k_mutex_unlock(&data->link_lock);
+
+	if (ret != -ENOTSUP) {
+		return ret;
+	}
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
 
 	if (!IS_ENABLED(CONFIG_NET_PROMISCUOUS_MODE) ||
 	    (type != ETHERNET_CONFIG_TYPE_PROMISC_MODE)) {
@@ -333,6 +395,21 @@ static int eth_renesas_ra_set_config(const struct device *dev, struct net_if *if
 
 	return 0;
 }
+
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+static int eth_renesas_ra_get_config(const struct device *dev, struct net_if *iface __unused,
+				     enum ethernet_config_type type, struct ethernet_config *config)
+{
+	struct eth_renesas_ra_data *data = dev->data;
+	int ret;
+
+	(void)k_mutex_lock(&data->link_lock, K_FOREVER);
+	ret = eth_renesas_ra_shaper_get_config(&data->shaper, type, config);
+	(void)k_mutex_unlock(&data->link_lock);
+
+	return ret;
+}
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
 
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
 static const struct device *eth_renesas_ra_get_ptp_dev(const struct device *dev,
@@ -402,16 +479,6 @@ static void eth_renesas_ra_tx_timestamp_flush(const struct device *dev)
 	}
 }
 
-static int eth_renesas_ra_tx_timestamp_request(const struct device *dev, bool enable)
-{
-	struct eth_renesas_ra_data *data = dev->data;
-	rmac_write_cfg_t write_cfg = {
-		.tx_timestamp_enable = enable ? 1U : 0U,
-	};
-
-	return (R_RMAC_SetWriteConfig(&data->fsp_ctrl, &write_cfg) == FSP_SUCCESS) ? 0 : -EIO;
-}
-
 /* FSP polls for the TX timestamp in its TX complete interrupt */
 static void eth_renesas_ra_tx_timestamp(const struct device *dev, struct net_pkt *pkt)
 {
@@ -437,7 +504,7 @@ static void eth_renesas_ra_tx_timestamp(const struct device *dev, struct net_pkt
 	net_if_add_tx_timestamp(pkt);
 }
 
-/* Returns true when a TX timestamp was requested for pkt */
+/* Returns true when a TX timestamp is to be requested for pkt */
 static bool eth_renesas_ra_tx_timestamp_start(const struct device *dev, struct net_pkt *pkt)
 {
 	const struct eth_renesas_ra_config *config = dev->config;
@@ -448,20 +515,7 @@ static bool eth_renesas_ra_tx_timestamp_start(const struct device *dev, struct n
 
 	eth_renesas_ra_tx_timestamp_flush(dev);
 
-	return eth_renesas_ra_tx_timestamp_request(dev, true) == 0;
-}
-
-static void eth_renesas_ra_tx_timestamp_end(const struct device *dev, struct net_pkt *pkt,
-					    bool sent)
-{
-	/* FSP only clears the request when it reclaims a frame that asked for a timestamp */
-	if (eth_renesas_ra_tx_timestamp_request(dev, false) != 0) {
-		LOG_DBG("Failed to clear TX timestamp request");
-	}
-
-	if (sent) {
-		eth_renesas_ra_tx_timestamp(dev, pkt);
-	}
+	return true;
 }
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
 
@@ -610,9 +664,13 @@ static int eth_renesas_ra_tx(const struct device *dev, struct net_pkt *pkt)
 	fsp_err_t fsp_err = FSP_ERR_NOT_INITIALIZED;
 	int ret = 0;
 	uint8_t *tx_buf;
+	rmac_write_cfg_t write_cfg = {0};
+	rmac_send_ctrl_tag_t *ctrl_tag;
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
 	bool tx_ts = false;
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
+
+	(void)k_mutex_lock(&data->tx_lock, K_FOREVER);
 
 	tx_buf = data->tx_buf_header[data->tx_buf_idx].buf;
 	data->tx_buf_idx = (data->tx_buf_idx + 1) % (data->tx_buf_num);
@@ -627,17 +685,28 @@ static int eth_renesas_ra_tx(const struct device *dev, struct net_pkt *pkt)
 		goto tx_end;
 	}
 
-	if (len > NET_ETH_MAX_FRAME_SIZE) {
+	/* FSP reads the send control tag right after the largest frame it sends */
+	if ((len > NET_ETH_MAX_FRAME_SIZE) || (len > RMAC_SEND_CTRL_TAG_POS)) {
 		ret = -EINVAL;
 		LOG_DBG("TX packet too large");
 		goto tx_end;
 	}
 
+	/* Traffic class uses ETHA queue and TAS gate */
+	ctrl_tag = (rmac_send_ctrl_tag_t *)&tx_buf[RMAC_SEND_CTRL_TAG_POS];
+	ctrl_tag->ipv_enable = true;
+	ctrl_tag->ipv = (uint8_t)net_tx_priority2tc(net_pkt_priority(pkt));
+
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
 	tx_ts = eth_renesas_ra_tx_timestamp_start(dev, pkt);
+	write_cfg.tx_timestamp_enable = tx_ts ? 1U : 0U;
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
 
-	fsp_err = R_RMAC_Write(&data->fsp_ctrl, tx_buf, (uint32_t)len);
+	fsp_err = R_RMAC_SetWriteConfig(&data->fsp_ctrl, &write_cfg);
+	if (fsp_err == FSP_SUCCESS) {
+		fsp_err = R_RMAC_Write(&data->fsp_ctrl, tx_buf, (uint32_t)len);
+	}
+
 	if (fsp_err != FSP_SUCCESS) {
 		ret = (fsp_err == FSP_ERR_ETHER_ERROR_TRANSMIT_BUFFER_FULL) ? -ENOBUFS : -EIO;
 		LOG_DBG("Write to FIFO failed, err=%d", fsp_err);
@@ -660,10 +729,12 @@ tx_end:
 #endif
 
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
-	if (tx_ts) {
-		eth_renesas_ra_tx_timestamp_end(dev, pkt, ret == 0);
+	if (tx_ts && (ret == 0)) {
+		eth_renesas_ra_tx_timestamp(dev, pkt);
 	}
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
+
+	(void)k_mutex_unlock(&data->tx_lock);
 
 	return ret;
 }
@@ -696,6 +767,10 @@ static int renesas_ra_eswm_init(const struct device *dev)
 		LOG_ERR("ESWM clock invalid");
 		return -EIO;
 	}
+
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+	eth_renesas_ra_shaper_clk_set_rate(eswclk);
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
 
 	fsp_err = R_LAYER3_SWITCH_Open(data->fsp_ctrl, data->fsp_cfg);
 	if (fsp_err != FSP_SUCCESS) {
@@ -760,7 +835,16 @@ static int renesas_ra_eth_init(const struct device *dev)
 	}
 
 	k_sem_init(&data->rx_sem, 0, K_SEM_MAX_LIMIT);
+	k_mutex_init(&data->tx_lock);
 	k_mutex_init(&data->link_lock);
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+	eth_renesas_ra_shaper_init(
+		&data->shaper,
+		((const rmac_extended_cfg_t *)data->fsp_cfg.p_extend)->p_ether_switch->p_ctrl,
+		data->fsp_cfg.channel,
+		COND_CODE_1(CONFIG_ETH_RENESAS_RA_PTP, (config->ptp_clock), (NULL)),
+		COND_CODE_1(CONFIG_ETH_RENESAS_RA_PTP, (config->ptp_timer), (0U)));
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
 #if defined(CONFIG_ETH_RENESAS_RA_USE_HW_WRITEBACK)
 	k_sem_init(&data->tx_sem, 0, 1);
 #endif
@@ -775,6 +859,9 @@ static DEVICE_API(ethernet, eth_renesas_ra_api) = {
 #endif /* CONFIG_NET_STATISTICS_ETHERNET */
 	.get_capabilities = eth_renesas_ra_get_capabilities,
 	.set_config = eth_renesas_ra_set_config,
+#if defined(CONFIG_ETH_RENESAS_RA_SHAPER)
+	.get_config = eth_renesas_ra_get_config,
+#endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
 	.get_phy = eth_renesas_ra_get_phy,
 	.send = eth_renesas_ra_tx,
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
