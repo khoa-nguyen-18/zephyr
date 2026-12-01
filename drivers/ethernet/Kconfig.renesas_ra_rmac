@@ -52,7 +52,19 @@ config ETH_RENESAS_RA_PTP
 	depends on NET_L2_PTP_TIMESTAMPING
 	help
 	  Timestamp frames with the ESWM gPTP timer selected by the ptp-clock
-	  property of the Ethernet port.
+	  property of the Ethernet port. TX timestamps are delivered from the
+	  TSDI interrupt, so the ESWM node needs the tsdi0 or tsdi1 interrupt
+	  of each used gPTP timer.
+
+config ETH_RENESAS_RA_PTP_TX_TIMESTAMP_TIMEOUT
+	int "TX timestamp timeout in milliseconds"
+	default 100 if ETH_RENESAS_RA_QBV
+	default 10
+	range 1 1000
+	depends on ETH_RENESAS_RA_PTP
+	help
+	  Time a frame keeps its slot while waiting for its TX timestamp.
+	  With TAS(Qbv), set it above one schedule cycle.
 
 config ETH_RENESAS_RA_QBV
 	bool "Time-aware shaper (802.1Qbv)"
