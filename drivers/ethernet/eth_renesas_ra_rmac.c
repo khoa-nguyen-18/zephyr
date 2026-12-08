@@ -260,7 +260,7 @@ static bool renesas_ra_eth_rx(const struct device *dev)
 					   NET_BUF_TIMEOUT);
 	if (pkt == NULL) {
 		if (rx_buf_held) {
-			R_RMAC_RxBufferUpdate(&data->fsp_ctrl, rx_buf);
+			R_RMAC_BufferRelease(&data->fsp_ctrl);
 		}
 		LOG_DBG("Failed to obtain RX buffer");
 		goto rx_end;
@@ -269,14 +269,14 @@ static bool renesas_ra_eth_rx(const struct device *dev)
 	ret = net_pkt_write(pkt, rx_buf, len);
 	if (ret < 0) {
 		if (rx_buf_held) {
-			R_RMAC_RxBufferUpdate(&data->fsp_ctrl, rx_buf);
+			R_RMAC_BufferRelease(&data->fsp_ctrl);
 		}
 		LOG_DBG("Failed to append RX buffer to packet");
 		net_pkt_unref(pkt);
 		goto rx_end;
 	}
 
-	fsp_err = R_RMAC_RxBufferUpdate(&data->fsp_ctrl, (void *)rx_buf);
+	fsp_err = R_RMAC_BufferRelease(&data->fsp_ctrl);
 	if (fsp_err != FSP_SUCCESS) {
 		LOG_DBG("Failed to release RX buffer");
 	}
@@ -538,8 +538,8 @@ static void renesas_ra_eswm_init_irq(void)
 
 static layer3_switch_extended_cfg_t eswm_ext_cfg = {
 	.p_ether_phy_instances = {NULL, NULL},
-	.fowarding_target_port_masks = {LAYER3_SWITCH_PORT_BITMASK_PORT2,
-					LAYER3_SWITCH_PORT_BITMASK_PORT2},
+	.forwarding_target_port_masks = {LAYER3_SWITCH_PORT_BITMASK_PORT2,
+					 LAYER3_SWITCH_PORT_BITMASK_PORT2},
 };
 static layer3_switch_instance_ctrl_t eswm_ctrl = {0};
 static ether_switch_cfg_t eswm_cfg = {
@@ -605,10 +605,10 @@ DEVICE_DT_INST_DEFINE(0, renesas_ra_eswm_init, NULL, &eswm_data, &eswm_config, P
 
 /* Descriptors declare */
 #define ETH_TX_DESC_DECLARE(idx, n)                                                                \
-	static layer3_switch_descriptor_t                                                          \
+	static layer3_switch_tx_descriptor_t                                                       \
 		eth##n##_tx_desc_array##idx[ETH_TX_BUF_NUM(n)] __eth_renesas_desc;
 #define ETH_RX_DESC_DECLARE(idx, n)                                                                \
-	static layer3_switch_descriptor_t                                                          \
+	static layer3_switch_rx_descriptor_t                                                       \
 		eth##n##_rx_desc_array##idx[ETH_RX_BUF_NUM(n)] __eth_renesas_desc;
 
 /* Queues declare */
@@ -694,6 +694,7 @@ DEVICE_DT_INST_DEFINE(0, renesas_ra_eswm_init, NULL, &eswm_data, &eswm_config, P
 		.buffer_node_num = ETH_BUF_NUM(n),                                                 \
 		.rmpi_irq = FSP_INVALID_VECTOR,                                                    \
 		.rmpi_ipl = BSP_IRQ_DISABLED,                                                      \
+		.transmission_descriptor_format = RMAC_TRANSMISSION_DESCRIPTOR_FORMAT_DIRECT,      \
 	};                                                                                         \
 	static struct eth_renesas_ra_data eth##n##_renesas_ra_data = {                             \
 		.fsp_cfg =                                                                         \
