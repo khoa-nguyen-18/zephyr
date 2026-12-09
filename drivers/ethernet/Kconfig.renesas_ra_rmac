@@ -33,6 +33,15 @@ config ETH_RENESAS_RA_USE_HW_WRITEBACK
 	  that the TX frame is written successfully. Note that enabling this option
 	  may cause ethernet write operations to take slightly longer.
 
+config ETH_RENESAS_RA_ZEROCOPY
+	bool "Zero-copy buffer mode"
+	default y
+	help
+	  The RMAC driver sends from and receives into the Ethernet driver
+	  buffers directly. Disable to let the RMAC driver copy each frame
+	  into and out of its own buffers, which costs one more copy per
+	  frame in each direction.
+
 config ETH_RENESAS_RA_ETHA_QUEUE_DEPTH
 	int "Frames per ETHA TX queue"
 	default 16
