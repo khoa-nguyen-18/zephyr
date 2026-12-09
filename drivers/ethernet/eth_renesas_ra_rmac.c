@@ -45,6 +45,8 @@ LOG_MODULE_REGISTER(eth_renesas_ra, CONFIG_ETHERNET_LOG_LEVEL);
 
 #define NET_BUF_TIMEOUT K_MSEC(100)
 #define RMAC_TX_TIMEOUT K_MSEC(1)
+/* Wait for FSP to finish with a TX buffer, a shaped traffic class can hold them for long */
+#define RMAC_TX_BUF_TIMEOUT K_MSEC(100)
 
 /* ETHA TX queues, one per IPV, sharing 512 descriptors */
 #define ETH_ETHA_QUEUE_NUM BSP_FEATURE_ESWM_ETHA_IPV_QUEUE_NUM
@@ -102,6 +104,17 @@ struct eth_renesas_ra_data {
 	struct k_sem rx_sem;
 	/* Serializes TX, one TX thread per traffic class can send */
 	struct k_mutex tx_lock;
+	/*
+	 * Zero-copy: counts the TX buffers FSP does not hold. FSP returns them in the order they
+	 * were written, so the next buffer in turn is free when the count is not zero.
+	 * Copy mode: signals that FSP freed one of its own TX buffers.
+	 */
+	struct k_sem tx_free_sem;
+#if !defined(CONFIG_ETH_RENESAS_RA_ZEROCOPY)
+	/* FSP copies frames from and to these buffers */
+	uint8_t tx_copy_buf[ETH_BUF_SIZE];
+	uint8_t rx_copy_buf[ETH_BUF_SIZE];
+#endif /* !CONFIG_ETH_RENESAS_RA_ZEROCOPY */
 #if defined(CONFIG_ETH_RENESAS_RA_USE_HW_WRITEBACK)
 	struct k_sem tx_sem;
 #endif
@@ -222,6 +235,81 @@ static void eth_renesas_ra_etha_config(const struct device *dev, enum phy_link_s
 #endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
 }
 
+static void eth_renesas_ra_tx_buf_reset(struct eth_renesas_ra_data *data)
+{
+	k_sem_reset(&data->tx_free_sem);
+
+#if defined(CONFIG_ETH_RENESAS_RA_ZEROCOPY)
+	for (uint8_t i = 0U; i < data->tx_buf_num; i++) {
+		k_sem_give(&data->tx_free_sem);
+	}
+#endif /* CONFIG_ETH_RENESAS_RA_ZEROCOPY */
+}
+
+/* Returns the buffer for the next TX frame, NULL when FSP holds all of them */
+static uint8_t *eth_renesas_ra_tx_buf_get(struct eth_renesas_ra_data *data)
+{
+#if defined(CONFIG_ETH_RENESAS_RA_ZEROCOPY)
+	if (k_sem_take(&data->tx_free_sem, RMAC_TX_BUF_TIMEOUT) != 0) {
+		return NULL;
+	}
+
+	return data->tx_buf_header[data->tx_buf_idx].buf;
+#else
+	return data->tx_copy_buf;
+#endif /* CONFIG_ETH_RENESAS_RA_ZEROCOPY */
+}
+
+/* After a TX attempt: a written buffer stays with FSP until it is sent, others are free again */
+static void eth_renesas_ra_tx_buf_put(struct eth_renesas_ra_data *data, bool written)
+{
+#if defined(CONFIG_ETH_RENESAS_RA_ZEROCOPY)
+	if (written) {
+		data->tx_buf_idx = (data->tx_buf_idx + 1U) % data->tx_buf_num;
+	} else {
+		k_sem_give(&data->tx_free_sem);
+	}
+#else
+	ARG_UNUSED(data);
+	ARG_UNUSED(written);
+#endif /* CONFIG_ETH_RENESAS_RA_ZEROCOPY */
+}
+
+/* From the TX complete interrupt, after FSP has reclaimed the sent descriptors */
+static void eth_renesas_ra_tx_buf_reclaim(struct eth_renesas_ra_data *data)
+{
+#if defined(CONFIG_ETH_RENESAS_RA_ZEROCOPY)
+	uint8_t *sent_buf;
+
+	/* Each sent buffer holds an FSP buffer node until it is returned here */
+	while (R_RMAC_TxStatusGet(&data->fsp_ctrl, &sent_buf) == FSP_SUCCESS) {
+		__ASSERT(k_sem_count_get(&data->tx_free_sem) < data->tx_buf_num,
+			 "TX buffer returned twice");
+		k_sem_give(&data->tx_free_sem);
+	}
+#else
+	/* FSP put its sent buffers back on its free list */
+	k_sem_give(&data->tx_free_sem);
+#endif /* CONFIG_ETH_RENESAS_RA_ZEROCOPY */
+}
+
+/* Hands the frame in tx_buf to FSP */
+static fsp_err_t eth_renesas_ra_tx_write(struct eth_renesas_ra_data *data, uint8_t *tx_buf,
+					 uint32_t len)
+{
+	fsp_err_t fsp_err = R_RMAC_Write(&data->fsp_ctrl, tx_buf, len);
+
+#if !defined(CONFIG_ETH_RENESAS_RA_ZEROCOPY)
+	/* FSP has no free buffer to copy the frame into, wait until it sent one */
+	while ((fsp_err == FSP_ERR_ETHER_ERROR_TRANSMIT_BUFFER_FULL) &&
+	       (k_sem_take(&data->tx_free_sem, RMAC_TX_BUF_TIMEOUT) == 0)) {
+		fsp_err = R_RMAC_Write(&data->fsp_ctrl, tx_buf, len);
+	}
+#endif /* !CONFIG_ETH_RENESAS_RA_ZEROCOPY */
+
+	return fsp_err;
+}
+
 static void eth_renesas_ra_link_change(const struct device *dev, struct phy_link_state *state)
 {
 	struct eth_renesas_ra_data *data = dev->data;
@@ -286,8 +374,12 @@ static void eth_renesas_ra_link_change(const struct device *dev, struct phy_link
 	r_rmac_phy_set_operation_mode(data->fsp_cfg.channel, RENESAS_RA_ETHA_DISABLE_MODE);
 	r_rmac_phy_set_operation_mode(data->fsp_cfg.channel, RENESAS_RA_ETHA_OPERATION_MODE);
 
+	/* FSP drops the TX buffers it still held, so all of them are free again */
+	(void)k_mutex_lock(&data->tx_lock, K_FOREVER);
 	rmac_init_buffers(&data->fsp_ctrl);
 	rmac_init_descriptors(&data->fsp_ctrl);
+	eth_renesas_ra_tx_buf_reset(data);
+	(void)k_mutex_unlock(&data->tx_lock);
 	eth_renesas_ra_rx_filter_set(data);
 
 	fsp_err = rmac_do_link(&data->fsp_ctrl, LAYER3_SWITCH_MAGIC_PACKET_DETECTION_DISABLE);
@@ -323,12 +415,13 @@ static void eth_rmac_cb(ether_callback_args_t *args)
 	struct eth_renesas_ra_data *data = eth_dev->data;
 
 	switch (args->event) {
-#if defined(CONFIG_ETH_RENESAS_RA_USE_HW_WRITEBACK)
 	case ETHER_EVENT_TX_COMPLETE:
+		eth_renesas_ra_tx_buf_reclaim(data);
+#if defined(CONFIG_ETH_RENESAS_RA_USE_HW_WRITEBACK)
 		/* tx frame written */
 		k_sem_give(&data->tx_sem);
-		break;
 #endif
+		break;
 	case ETHER_EVENT_RX_MESSAGE_LOST:
 	case ETHER_EVENT_RX_COMPLETE:
 		/* new rx frame is ready to read */
@@ -786,6 +879,40 @@ static void eth_renesas_ra_tx_timestamp_release_port(const struct device *dev)
 }
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
 
+/*
+ * Zero-copy: rx_buf points into the FSP buffer, which FSP holds until it is released.
+ * Copy mode: FSP copies the frame into the driver buffer.
+ */
+static fsp_err_t eth_renesas_ra_rx_read(struct eth_renesas_ra_data *data, uint8_t **rx_buf,
+					size_t *len)
+{
+	uint32_t rx_len = ETH_BUF_SIZE;
+	fsp_err_t fsp_err;
+
+#if defined(CONFIG_ETH_RENESAS_RA_ZEROCOPY)
+	fsp_err = R_RMAC_Read(&data->fsp_ctrl, rx_buf, &rx_len);
+#else
+	*rx_buf = data->rx_copy_buf;
+	fsp_err = R_RMAC_Read(&data->fsp_ctrl, data->rx_copy_buf, &rx_len);
+#endif /* CONFIG_ETH_RENESAS_RA_ZEROCOPY */
+
+	*len = rx_len;
+
+	return fsp_err;
+}
+
+/* Zero-copy: gives the FSP buffer back for reception. Copy mode: FSP did it in the read */
+static void eth_renesas_ra_rx_buf_release(struct eth_renesas_ra_data *data)
+{
+#if defined(CONFIG_ETH_RENESAS_RA_ZEROCOPY)
+	if (R_RMAC_BufferRelease(&data->fsp_ctrl) != FSP_SUCCESS) {
+		LOG_DBG("Failed to release RX buffer");
+	}
+#else
+	ARG_UNUSED(data);
+#endif /* CONFIG_ETH_RENESAS_RA_ZEROCOPY */
+}
+
 static bool renesas_ra_eth_rx(const struct device *dev)
 {
 	struct eth_renesas_ra_data *data = dev->data;
@@ -802,7 +929,7 @@ static bool renesas_ra_eth_rx(const struct device *dev)
 	(void)R_RMAC_GetRxTimestamp(&data->fsp_ctrl, &data->rx_timestamp);
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
 
-	fsp_err = R_RMAC_Read(&data->fsp_ctrl, &rx_buf, (uint32_t *)&len);
+	fsp_err = eth_renesas_ra_rx_read(data, &rx_buf, &len);
 
 	if (fsp_err == FSP_SUCCESS) {
 		rx_buf_held = true;
@@ -821,7 +948,7 @@ static bool renesas_ra_eth_rx(const struct device *dev)
 					   NET_BUF_TIMEOUT);
 	if (pkt == NULL) {
 		if (rx_buf_held) {
-			R_RMAC_BufferRelease(&data->fsp_ctrl);
+			eth_renesas_ra_rx_buf_release(data);
 		}
 		LOG_DBG("Failed to obtain RX buffer");
 		goto rx_end;
@@ -830,17 +957,14 @@ static bool renesas_ra_eth_rx(const struct device *dev)
 	ret = net_pkt_write(pkt, rx_buf, len);
 	if (ret < 0) {
 		if (rx_buf_held) {
-			R_RMAC_BufferRelease(&data->fsp_ctrl);
+			eth_renesas_ra_rx_buf_release(data);
 		}
 		LOG_DBG("Failed to append RX buffer to packet");
 		net_pkt_unref(pkt);
 		goto rx_end;
 	}
 
-	fsp_err = R_RMAC_BufferRelease(&data->fsp_ctrl);
-	if (fsp_err != FSP_SUCCESS) {
-		LOG_DBG("Failed to release RX buffer");
-	}
+	eth_renesas_ra_rx_buf_release(data);
 
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
 	eth_renesas_ra_timestamp_rx_pkt(dev, pkt);
@@ -939,8 +1063,12 @@ static int eth_renesas_ra_tx(const struct device *dev, struct net_pkt *pkt)
 
 	(void)k_mutex_lock(&data->tx_lock, K_FOREVER);
 
-	tx_buf = data->tx_buf_header[data->tx_buf_idx].buf;
-	data->tx_buf_idx = (data->tx_buf_idx + 1) % (data->tx_buf_num);
+	tx_buf = eth_renesas_ra_tx_buf_get(data);
+	if (tx_buf == NULL) {
+		ret = -ENOBUFS;
+		LOG_DBG("No free TX buffer");
+		goto tx_end;
+	}
 
 #if defined(CONFIG_ETH_RENESAS_RA_USE_HW_WRITEBACK)
 	k_sem_reset(&data->tx_sem);
@@ -975,7 +1103,7 @@ static int eth_renesas_ra_tx(const struct device *dev, struct net_pkt *pkt)
 
 	fsp_err = R_RMAC_SetWriteConfig(&data->fsp_ctrl, &write_cfg);
 	if (fsp_err == FSP_SUCCESS) {
-		fsp_err = R_RMAC_Write(&data->fsp_ctrl, tx_buf, (uint32_t)len);
+		fsp_err = eth_renesas_ra_tx_write(data, tx_buf, (uint32_t)len);
 	}
 
 	if (fsp_err != FSP_SUCCESS) {
@@ -989,18 +1117,14 @@ static int eth_renesas_ra_tx(const struct device *dev, struct net_pkt *pkt)
 	}
 
 tx_end:
+	if (tx_buf != NULL) {
+		eth_renesas_ra_tx_buf_put(data, fsp_err == FSP_SUCCESS);
+	}
 
 #if defined(CONFIG_ETH_RENESAS_RA_USE_HW_WRITEBACK)
 	if (fsp_err == FSP_SUCCESS) {
 		/* wait descriptor write back complete */
 		ret = k_sem_take(&data->tx_sem, RMAC_TX_TIMEOUT);
-
-		uint8_t *sent_buf = NULL;
-
-		fsp_err = R_RMAC_TxStatusGet(&data->fsp_ctrl, &sent_buf);
-		if (fsp_err != FSP_SUCCESS || sent_buf != tx_buf) {
-			ret = -EIO;
-		}
 	}
 #endif
 
@@ -1113,6 +1237,9 @@ static int renesas_ra_eth_init(const struct device *dev)
 	k_sem_init(&data->rx_sem, 0, K_SEM_MAX_LIMIT);
 	k_mutex_init(&data->tx_lock);
 	k_mutex_init(&data->link_lock);
+	k_sem_init(&data->tx_free_sem, 0U,
+		   IS_ENABLED(CONFIG_ETH_RENESAS_RA_ZEROCOPY) ? data->tx_buf_num : 1U);
+	eth_renesas_ra_tx_buf_reset(data);
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
 	eth_renesas_ra_tx_timestamp_init(dev);
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
@@ -1203,7 +1330,7 @@ static layer3_switch_extended_cfg_t eswm_ext_cfg = {
 	IF_ENABLED(CONFIG_ETH_RENESAS_RA_PTP,
 		   (.p_ts_descriptor_arrays = {&eth_ts_queue_cfg[0], &eth_ts_queue_cfg[1]},))
 };
-static layer3_switch_instance_ctrl_t eswm_ctrl = {0};
+static layer3_switch_instance_ctrl_t eswm_ctrl __nocache_load = {0};
 static ether_switch_cfg_t eswm_cfg = {
 	.channel = 0,
 	.p_extend = &eswm_ext_cfg,
@@ -1371,7 +1498,6 @@ BUILD_ASSERT(sizeof(layer3_switch_rx_descriptor_t) == ETH_RX_DESC_SIZE,
 	}
 
 /* Buffer configuration for device data */
-#define ETH_RENESAS_RA_DATA_BUF_MODE ETHER_ZEROCOPY_ENABLE
 #define ETH_TX_BUF_HEADER_DECLARE(idx, n)                                                          \
 	{                                                                                          \
 		.buf = ETH_TX_BUF_PTR_DECLARE(idx, n),                                             \
@@ -1435,7 +1561,9 @@ BUILD_ASSERT(sizeof(layer3_switch_rx_descriptor_t) == ETH_RX_DESC_SIZE,
 				.pp_ether_buffers = eth##n##_pp_buffers,                           \
 				.ether_buffer_size = ETH_BUF_SIZE,                                 \
 				.padding = ETHER_PADDING_DISABLE,                                  \
-				.zerocopy = ETH_RENESAS_RA_DATA_BUF_MODE,                          \
+				.zerocopy = IS_ENABLED(CONFIG_ETH_RENESAS_RA_ZEROCOPY)             \
+						    ? ETHER_ZEROCOPY_ENABLE                        \
+						    : ETHER_ZEROCOPY_DISABLE,                      \
 				.multicast = ETHER_MULTICAST_ENABLE,                               \
 				.promiscuous = ETHER_PROMISCUOUS_DISABLE,                          \
 				.flow_control = ETHER_FLOW_CONTROL_DISABLE,                        \
