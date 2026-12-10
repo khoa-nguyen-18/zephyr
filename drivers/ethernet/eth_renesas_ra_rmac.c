@@ -51,6 +51,9 @@ LOG_MODULE_REGISTER(eth_renesas_ra, CONFIG_ETHERNET_LOG_LEVEL);
 /* ETHA TX queues, one per IPV, sharing 512 descriptors */
 #define ETH_ETHA_QUEUE_NUM BSP_FEATURE_ESWM_ETHA_IPV_QUEUE_NUM
 
+/* Switch frame buffer slot size in byte, shared by TX, RX and every port */
+#define ETH_SWITCH_SLOT_SIZE (128U)
+
 BUILD_ASSERT(ETH_BUF_SIZE >= RMAC_SEND_BUFFER_SIZE_WITH_CTRL_TAG,
 	     "TX buffers must hold the FSP send control tag");
 
@@ -1048,13 +1051,41 @@ const struct device *eth_renesas_ra_get_phy(const struct device *dev, struct net
 	return config->phy_dev;
 }
 
+/*
+ * Check if:
+ *  + The etha queue(q) not full.
+ *  + The switch own buffer still has enough room.
+ *  + The queue holds no more of the switch buffer than stays free, so a backlogged
+ *    queue always leaves room for the others.
+ *
+ * The last check is the dynamic threshold of Choudhury and Hahne, "Dynamic Queue
+ * Length Thresholds for Shared-Memory Packet Switches" (IEEE/ACM ToN, 1998), with
+ * alpha = 1: N backlogged queues each settle at 1/(N + 1) of the buffer above the
+ * reserve, and the rest stays free for the others.
+ */
+static bool eth_renesas_ra_tx_has_room(struct eth_renesas_ra_data *data, uint8_t q, size_t len)
+{
+	R_ETHA0_Type *etha = r_rmac_etha_reg(data->fsp_cfg.channel);
+	uint32_t queued = (&etha->EATDQM0)[q] & R_ETHA0_EATDQM0_DNQ_Msk;
+	uint32_t free_slots = R_COMA->CABPPCM & R_COMA_CABPPCM_RPC_Msk;
+	uint32_t slots = DIV_ROUND_UP(len, ETH_SWITCH_SLOT_SIZE);
+
+	if ((queued >= CONFIG_ETH_RENESAS_RA_ETHA_QUEUE_DEPTH) ||
+	    (free_slots < CONFIG_ETH_RENESAS_RA_RX_RESERVE)) {
+		return false;
+	}
+
+	return ((queued + 1U) * slots) <= (free_slots - CONFIG_ETH_RENESAS_RA_RX_RESERVE);
+}
+
 static int eth_renesas_ra_tx(const struct device *dev, struct net_pkt *pkt)
 {
 	struct eth_renesas_ra_data *data = dev->data;
 	size_t len = net_pkt_get_len(pkt);
+	uint8_t tc = (uint8_t)net_tx_priority2tc(net_pkt_priority(pkt));
 	fsp_err_t fsp_err = FSP_ERR_NOT_INITIALIZED;
 	int ret = 0;
-	uint8_t *tx_buf;
+	uint8_t *tx_buf = NULL;
 	rmac_write_cfg_t write_cfg = {0};
 	rmac_send_ctrl_tag_t *ctrl_tag;
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
@@ -1062,6 +1093,12 @@ static int eth_renesas_ra_tx(const struct device *dev, struct net_pkt *pkt)
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
 
 	(void)k_mutex_lock(&data->tx_lock, K_FOREVER);
+
+	if (!eth_renesas_ra_tx_has_room(data, tc, len)) {
+		ret = -ENOBUFS;
+		LOG_DBG("No room in the switch for TX frame of traffic class %u", tc);
+		goto tx_end;
+	}
 
 	tx_buf = eth_renesas_ra_tx_buf_get(data);
 	if (tx_buf == NULL) {
@@ -1090,7 +1127,7 @@ static int eth_renesas_ra_tx(const struct device *dev, struct net_pkt *pkt)
 	/* Traffic class uses ETHA queue and TAS gate */
 	ctrl_tag = (rmac_send_ctrl_tag_t *)&tx_buf[RMAC_SEND_CTRL_TAG_POS];
 	ctrl_tag->ipv_enable = true;
-	ctrl_tag->ipv = (uint8_t)net_tx_priority2tc(net_pkt_priority(pkt));
+	ctrl_tag->ipv = tc;
 
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
 	ret = eth_renesas_ra_tx_timestamp_start(dev, pkt, &tx_ts);

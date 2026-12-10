@@ -48,11 +48,16 @@ config ETH_RENESAS_RA_ETHA_QUEUE_DEPTH
 	range 1 64
 	help
 	  Maximum number of frames in the ETHA TX queue of each traffic class.
-	  A frame sent to a full queue is dropped. All queues share the switch
-	  frame buffer of 512 slots of 128 bytes, which RX and the other port
-	  also use. When the queued frames fully fill it, every traffic class stalls
-	  until frames drain. Keep depth x classes x slots per frame below 512
-	  to prevent this, for example 5 for 8 classes of 1536-byte frames.
+	  A frame sent to a full queue is dropped.
+
+config ETH_RENESAS_RA_RX_RESERVE
+	int "Switch frame buffer slots kept for RX"
+	default 128
+	range 0 384
+	help
+    How many slot is reserved by the ethernet switch for RX. The switch 
+    rejects RX frames when its buffer of 512 slots of 128 bytes runs low, 
+    so the reserve keeps RX working while a TX traffic class is backlogged.
 
 config ETH_RENESAS_RA_PTP
 	bool
@@ -80,6 +85,7 @@ config ETH_RENESAS_RA_QBV
 	default y
 	depends on NET_QBV
 	depends on ETH_RENESAS_RA_PTP
+	depends on NET_TC_TX_COUNT > 0
 	help
 	  Enable TAS support in software.
 
