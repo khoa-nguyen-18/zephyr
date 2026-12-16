@@ -18,6 +18,7 @@
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/net/phy.h>
 #include <zephyr/sys/util.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/logging/log.h>
 #include "r_rmac.h"
 #include "r_layer3_switch.h"
@@ -492,8 +493,8 @@ void eth_renesas_ra_link_unlock(const struct device *dev)
 static enum ethernet_hw_caps eth_renesas_ra_get_capabilities(const struct device *dev,
 							     struct net_if *iface __unused)
 {
-	enum ethernet_hw_caps caps =
-		ETHERNET_LINK_10BASE | ETHERNET_LINK_100BASE | ETHERNET_LINK_1000BASE;
+	enum ethernet_hw_caps caps = ETHERNET_LINK_10BASE | ETHERNET_LINK_100BASE |
+				     ETHERNET_LINK_1000BASE | ETHERNET_HW_VLAN;
 
 	if (IS_ENABLED(CONFIG_NET_PROMISCUOUS_MODE)) {
 		caps |= ETHERNET_PROMISC_MODE;
@@ -918,6 +919,24 @@ static fsp_err_t eth_renesas_ra_rx_read(struct eth_renesas_ra_data *data, uint8_
 	return fsp_err;
 }
 
+/*
+ * Sets the priority of a received VLAN frame from its PCP, so that the network stack handles it
+ * in the matching RX traffic class.
+ */
+static void eth_renesas_ra_rx_priority_set(struct net_pkt *pkt, const uint8_t *frame, size_t len)
+{
+	uint16_t tci;
+
+	if (!IS_ENABLED(CONFIG_NET_VLAN) || (len < sizeof(struct net_eth_vlan_hdr)) ||
+	    (sys_get_be16(&frame[offsetof(struct net_eth_vlan_hdr, vlan.tpid)]) !=
+	     NET_ETH_PTYPE_VLAN)) {
+		return;
+	}
+
+	tci = sys_get_be16(&frame[offsetof(struct net_eth_vlan_hdr, vlan.tci)]);
+	net_pkt_set_priority(pkt, net_vlan2priority(net_eth_vlan_get_pcp(tci)));
+}
+
 /* Zero-copy: gives the FSP buffer back for reception. Copy mode: FSP did it in the read */
 static void eth_renesas_ra_rx_buf_release(struct eth_renesas_ra_data *data)
 {
@@ -981,6 +1000,7 @@ static bool renesas_ra_eth_rx(const struct device *dev)
 		goto rx_end;
 	}
 
+	eth_renesas_ra_rx_priority_set(pkt, rx_buf, len);
 	eth_renesas_ra_rx_buf_release(data);
 
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
@@ -1380,6 +1400,9 @@ static layer3_switch_extended_cfg_t eswm_ext_cfg = {
 	.gptp_timer_numbers = {DT_INST_FOREACH_CHILD_STATUS_OKAY(0, ETH_GPTP_TIMER_NUMBER_ENTRY)},
 	IF_ENABLED(CONFIG_ETH_RENESAS_RA_PTP,
 		   (.p_ts_descriptor_arrays = {&eth_ts_queue_cfg[0], &eth_ts_queue_cfg[1]},))
+	.vlan_egress_mode_list = {LAYER3_SWITCH_VLAN_EGRESS_MODE_SC_TAG,
+				  LAYER3_SWITCH_VLAN_EGRESS_MODE_SC_TAG,
+				  LAYER3_SWITCH_VLAN_EGRESS_MODE_SC_TAG},
 };
 static layer3_switch_instance_ctrl_t eswm_ctrl __nocache_load = {0};
 static ether_switch_cfg_t eswm_cfg = {
