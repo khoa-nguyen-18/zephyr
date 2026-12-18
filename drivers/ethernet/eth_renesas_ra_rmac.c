@@ -6,6 +6,7 @@
 
 #include <soc.h>
 #include <errno.h>
+#include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/irq.h>
 #include <zephyr/net/net_pkt.h>
@@ -57,6 +58,10 @@ LOG_MODULE_REGISTER(eth_renesas_ra, CONFIG_ETHERNET_LOG_LEVEL);
 
 BUILD_ASSERT(ETH_BUF_SIZE >= RMAC_SEND_BUFFER_SIZE_WITH_CTRL_TAG,
 	     "TX buffers must hold the FSP send control tag");
+
+/* Error events counted in the Ethernet statistics, see eth_renesas_ra_stats_update() */
+#define ETH_STATS_RX_ALLOC_FAILED BIT(0)
+#define ETH_STATS_TX_DROPPED      BIT(1)
 
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
 /* TX timestamp queue length, including the LINKFIX descriptor */
@@ -897,6 +902,23 @@ static void eth_renesas_ra_tx_timestamp_release_port(const struct device *dev)
 }
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
 
+/* Counts the driver events in events, a mask of ETH_STATS_* */
+static inline void eth_renesas_ra_stats_update(struct eth_renesas_ra_data *data, uint32_t events)
+{
+#if defined(CONFIG_NET_STATISTICS_ETHERNET)
+	if ((events & ETH_STATS_RX_ALLOC_FAILED) != 0U) {
+		data->stats.error_details.rx_buf_alloc_failed++;
+	}
+
+	if ((events & ETH_STATS_TX_DROPPED) != 0U) {
+		data->stats.tx_dropped++;
+	}
+#else
+	ARG_UNUSED(data);
+	ARG_UNUSED(events);
+#endif /* CONFIG_NET_STATISTICS_ETHERNET */
+}
+
 /*
  * Zero-copy: rx_buf points into the FSP buffer, which FSP holds until it is released.
  * Copy mode: FSP copies the frame into the driver buffer.
@@ -987,6 +1009,10 @@ static bool renesas_ra_eth_rx(const struct device *dev)
 			eth_renesas_ra_rx_buf_release(data);
 		}
 		LOG_DBG("Failed to obtain RX buffer");
+		if (IS_ENABLED(CONFIG_NET_STATISTICS_ETHERNET)) {
+			eth_renesas_ra_stats_update(data, ETH_STATS_RX_ALLOC_FAILED);
+		}
+		ret = -ENOMEM;
 		goto rx_end;
 	}
 
@@ -1068,14 +1094,51 @@ static void eth_renesas_ra_init_iface(struct net_if *iface)
 }
 
 #if defined(CONFIG_NET_STATISTICS_ETHERNET)
-static struct net_stats_eth *eth_renesas_ra_get_stats(const struct device *dev,
-						      struct net_if *iface __unused)
+static void eth_renesas_ra_stats_hw_update(struct eth_renesas_ra_data *data)
+{
+	R_RMAC0_Type *rmac = data->fsp_ctrl.p_reg_rmac;
+	struct net_stats_eth *stats = &data->stats;
+	/* Frames with an FCS error, including the bad undersize and oversize frames */
+	uint32_t crc = rmac->MRFMEFC;
+	uint32_t phy = rmac->MRPEFC + rmac->MRNEFC;
+	uint32_t undersize_good = rmac->MRGUEFC;
+	uint32_t undersize = undersize_good + rmac->MRBUEFC;
+	uint32_t oversize_good = rmac->MRGOEFC;
+	uint32_t oversize = oversize_good + rmac->MRBOEFC;
+	uint32_t overflow = rmac->MROVFC;
+
+	stats->error_details.rx_crc_errors += crc;
+	stats->error_details.rx_frame_errors += phy;
+	stats->error_details.rx_short_length_errors += undersize;
+	stats->error_details.rx_long_length_errors += oversize;
+	stats->error_details.rx_length_errors += undersize + oversize;
+	stats->error_details.rx_over_errors += overflow;
+	stats->errors.rx += crc + phy + undersize_good + oversize_good + overflow;
+	stats->errors.tx += rmac->MTEFC;
+}
+
+/*
+ * The network stack asks for the common statistics on every frame it counts, the RMAC counters
+ * are read only when all statistics are requested.
+ */
+static struct net_stats_eth *eth_renesas_ra_get_stats_type(const struct device *dev,
+							   struct net_if *iface __unused,
+							   uint32_t type)
 {
 	struct eth_renesas_ra_data *data = dev->data;
+
+	if (type != ETHERNET_STATS_TYPE_COMMON) {
+		eth_renesas_ra_stats_hw_update(data);
+	}
 
 	return &data->stats;
 }
 
+static void eth_renesas_ra_stats_init(struct eth_renesas_ra_data *data)
+{
+	eth_renesas_ra_stats_hw_update(data);
+	memset(&data->stats, 0, sizeof(data->stats));
+}
 #endif /* CONFIG_NET_STATISTICS_ETHERNET */
 
 const struct device *eth_renesas_ra_get_phy(const struct device *dev, struct net_if *iface __unused)
@@ -1192,6 +1255,10 @@ tx_end:
 		eth_renesas_ra_tx_buf_put(data, fsp_err == FSP_SUCCESS);
 	}
 
+	if (IS_ENABLED(CONFIG_NET_STATISTICS_ETHERNET) && (ret == -ENOBUFS)) {
+		eth_renesas_ra_stats_update(data, ETH_STATS_TX_DROPPED);
+	}
+
 #if defined(CONFIG_ETH_RENESAS_RA_USE_HW_WRITEBACK)
 	if (fsp_err == FSP_SUCCESS) {
 		/* wait descriptor write back complete */
@@ -1298,6 +1365,10 @@ static int renesas_ra_eth_init(const struct device *dev)
 
 	phy_type_setting(dev);
 
+#if defined(CONFIG_NET_STATISTICS_ETHERNET)
+	eth_renesas_ra_stats_init(data);
+#endif /* CONFIG_NET_STATISTICS_ETHERNET */
+
 	fsp_err = R_RMAC_CallbackSet(&data->fsp_ctrl, (void *)&eth_rmac_cb, (void *)dev,
 				     &data->fsp_cb);
 	if (fsp_err != FSP_SUCCESS) {
@@ -1332,7 +1403,7 @@ static int renesas_ra_eth_init(const struct device *dev)
 static DEVICE_API(ethernet, eth_renesas_ra_api) = {
 	.iface_api.init = eth_renesas_ra_init_iface,
 #if defined(CONFIG_NET_STATISTICS_ETHERNET)
-	.get_stats = eth_renesas_ra_get_stats,
+	.get_stats_type = eth_renesas_ra_get_stats_type,
 #endif /* CONFIG_NET_STATISTICS_ETHERNET */
 	.get_capabilities = eth_renesas_ra_get_capabilities,
 	.set_config = eth_renesas_ra_set_config,
