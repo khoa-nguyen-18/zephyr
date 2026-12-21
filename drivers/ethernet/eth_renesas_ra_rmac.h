@@ -13,6 +13,7 @@
 #define ZEPHYR_INCLUDE_DRIVERS_ETH_RENESAS_RA_RMAC_H__
 
 #include <stdint.h>
+#include <zephyr/device.h>
 
 /**
  * @defgroup renesas_ra_eth_rmac_defs Renesas RA Ethernet Definitions
@@ -31,6 +32,18 @@
 #define RENESAS_RA_ETHA_REG_SIZE (R_ETHA1_BASE - R_ETHA0_BASE) /**< Size of ETHA register area. */
 
 /** @} end of renesas_ra_eth_rmac_defs group */
+
+/**
+ * @brief Get the ETHA registers of a port.
+ *
+ * @param[in] channel RMAC channel number.
+ *
+ * @return ETHA registers of the port.
+ */
+static inline R_ETHA0_Type *r_rmac_etha_reg(uint8_t channel)
+{
+	return (R_ETHA0_Type *)(R_ETHA0_BASE + (RENESAS_RA_ETHA_REG_SIZE * channel));
+}
 
 /**
  * @brief Get the current PHY operation mode.
@@ -71,5 +84,19 @@ static inline void r_rmac_phy_set_operation_mode(uint8_t channel, uint8_t mode)
 		p_reg_rmac->MIOC_b.MIOC = 0x00;
 	}
 }
+
+/**
+ * @brief Take the link lock of a port.
+ *
+ * @param[in] dev Ethernet device of the port.
+ */
+void eth_renesas_ra_link_lock(const struct device *dev);
+
+/**
+ * @brief Release the link lock of a port.
+ *
+ * @param[in] dev Ethernet device of the port.
+ */
+void eth_renesas_ra_link_unlock(const struct device *dev);
 
 #endif /* ZEPHYR_INCLUDE_DRIVERS_ETH_RENESAS_RA_RMAC_H__ */
