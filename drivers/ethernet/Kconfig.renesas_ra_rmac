@@ -33,4 +33,72 @@ config ETH_RENESAS_RA_USE_HW_WRITEBACK
 	  that the TX frame is written successfully. Note that enabling this option
 	  may cause ethernet write operations to take slightly longer.
 
+config ETH_RENESAS_RA_PTP
+	bool
+	default y
+	depends on PTP_CLOCK_RENESAS_RA_GPTP
+	depends on NET_L2_PTP_TIMESTAMPING
+	help
+	  Timestamp frames with the ESWM gPTP timer selected by the ptp-clock
+	  property of the Ethernet port.
+
+config ETH_RENESAS_RA_PTP_TX_TIMESTAMP_ASYNC
+	bool "Deliver TX timestamps asynchronously"
+	default y
+	depends on ETH_RENESAS_RA_PTP
+	help
+	  Deliver TX timestamps from the TSDI interrupt instead of polling for
+	  them in the send path with interrupts masked. Needs the tsdi0 or
+	  tsdi1 interrupt of each used gPTP timer in the ESWM node.
+
+config ETH_RENESAS_RA_PTP_TX_TIMESTAMP_TIMEOUT
+	int "TX timestamp timeout in milliseconds"
+	default 100 if ETH_RENESAS_RA_QBV
+	default 10
+	range 1 1000
+	depends on ETH_RENESAS_RA_PTP_TX_TIMESTAMP_ASYNC
+	help
+	  Time a frame keeps its slot while waiting for its TX timestamp.
+	  With TAS(Qbv), set it above one schedule cycle.
+
+config ETH_RENESAS_RA_QBV
+	bool "Time-aware shaper (802.1Qbv)"
+	default y
+	depends on NET_QBV
+	depends on ETH_RENESAS_RA_PTP
+	help
+	  Enable TAS support in software.
+
+if ETH_RENESAS_RA_QBV
+
+config ETH_RENESAS_RA_QBV_GCL_LEN
+	int "Maximum gate control list length"
+	default 16
+	range 1 247
+	help
+	  Maximum number of rows in the gate control list of a port.
+
+config ETH_RENESAS_RA_QBV_SYNC_JITTER
+	int "gPTP synchronization jitter in nanoseconds"
+	default 0
+	range 0 65535
+	help
+	  Maximum gPTP synchronization and clock derivation jitter. It is
+	  added to the TAS jitter calibration, which closes each gate early
+	  by the total jitter.
+
+endif # ETH_RENESAS_RA_QBV
+
+config ETH_RENESAS_RA_QAV
+	bool "Credit-based shaper (802.1Qav)"
+	default y
+	depends on NET_L2_ETHERNET_MGMT
+	depends on NET_TC_TX_COUNT > 0
+	help
+	  Enable CBS support in software.
+
+config ETH_RENESAS_RA_SHAPER
+	bool
+	default y if ETH_RENESAS_RA_QBV || ETH_RENESAS_RA_QAV
+
 endif
