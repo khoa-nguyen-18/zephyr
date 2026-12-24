@@ -4,33 +4,30 @@
  */
 
 /*
- * The TAS and CBS parameters of a port are stored in zephyr_cfg in shaper context
- * The TAS and CBS register values are calculated from zephyr_cfg and the link speed, 
- * so only while the link is up:
- * - With the link down, a parameter is checked on its own and stored.
- * - With the link up, a parameter is set in a copy of zephyr_cfg and the register values are
- *   calculated from the copy. If they are valid, they are written to the registers and the copy
- *   replaces zephyr_cfg. Otherwise the request fails and nothing changes. 
- * - At link up, the register values are calculated from zephyr_cfg and written. If they are not
- *   valid, an error is logged and TAS and CBS are disabled until the next valid parameter or
- *   link up.
- *
- * While TAS is disabled, the rows are not checked and CBS is calculated with the gates always
- * open. While it is enabled, each TAS parameter must leave a valid schedule, so a schedule that
- * takes several parameters to change is set with TAS disabled.
+ * zephyr_cfg holds the parameters of a port. With the link down, a parameter is checked on its own
+ * and stored. With the link up, all parameters are checked together and written, or the request
+ * fails and nothing changes. A schedule that takes several parameters to change is set with TAS
+ * disabled.
  *
  * Call flow
  *
  *   shaper_set_config()
  *     shaper_param_check()
- *     tas_store() or cbs_store()
+ *     tas_store(), cbs_store() or preempt_store()
  *     shaper_update()
  *
- *   shaper_link_config()             ETHA in CONFIG mode: TAS jitter, link speed
+ *   shaper_link_config()             ETHA in CONFIG mode: TAS jitter, express queues, link speed
  *   shaper_link_up()                 ETHA in OPERATION mode
+ *     preempt_verify_start()
  *     shaper_update()
  *     shaper_disable()               when shaper_update() fails
  *   shaper_link_down()
+ *
+ *   shaper_verify_isr()              the link partner supports preemption
+ *     k_work_submit()
+ *   preempt_verify_handle()          system workqueue
+ *     eth_renesas_ra_link_lock()
+ *     shaper_update()
  *
  *   clock_step_handle()              PTP clock set back, may run with interrupts locked
  *     k_work_submit()
@@ -50,6 +47,7 @@
  *     shaper_write()                 link up only
  *
  *   shaper_write()
+ *     preempt_write()                stops the port when the preemptable queues change
  *     tas_write()
  *       tas_start_time_set()
  *       tas_disable()
@@ -100,6 +98,8 @@ LOG_MODULE_DECLARE(eth_renesas_ra, CONFIG_ETHERNET_LOG_LEVEL);
 #define ETH_TAS_FABRIC_LATENCY      2U
 #define ETH_TAS_FABRIC_JITTER_1000M 9U
 #define ETH_TAS_FABRIC_JITTER_100M  45U
+/* Jitter added by preemption in ESWCLK cycles, 33.5.1.6.3 */
+#define ETH_TAS_PREEMPT_JITTER      5U
 #endif /* CONFIG_ETH_RENESAS_RA_QBV */
 
 #if defined(CONFIG_ETH_RENESAS_RA_QBV)
@@ -139,8 +139,12 @@ static uint32_t eswm_clk_period;
 #if defined(CONFIG_ETH_RENESAS_RA_QBV)
 static int eth_renesas_ra_tas_timing_get(enum phy_link_speed speed,
 					 struct eth_renesas_ra_tas_timing *timing);
-static uint32_t eth_renesas_ra_tas_jitter_calc(const struct eth_renesas_ra_tas_timing *timing);
-static uint32_t eth_renesas_ra_tas_latency_calc(const struct eth_renesas_ra_tas_timing *timing);
+static uint32_t eth_renesas_ra_tas_jitter_calc(const struct eth_renesas_ra_tas_timing *timing,
+					       uint32_t preempt_jitter);
+static void eth_renesas_ra_tas_jitter_set(const struct eth_renesas_ra_shaper *sh,
+					  uint32_t preempt_jitter);
+static uint32_t eth_renesas_ra_tas_latency_calc(const struct eth_renesas_ra_tas_timing *timing,
+						bool preempt);
 static void eth_renesas_ra_tas_disable(R_ETHA0_Type *etha);
 static layer3_switch_tas_gate_state_t eth_renesas_ra_tas_gate_state_get(uint8_t gates,
 									uint8_t gate);
@@ -170,8 +174,7 @@ static void eth_renesas_ra_tas_store(struct eth_renesas_ra_shaper_zephyr_cfg *cf
 				     const struct ethernet_qbv_param *param);
 static int eth_renesas_ra_tas_get(const struct eth_renesas_ra_shaper_zephyr_cfg *cfg,
 				  struct ethernet_qbv_param *param);
-static void eth_renesas_ra_tas_recovery_init(struct eth_renesas_ra_shaper *sh,
-					     const struct device *eth_dev);
+static void eth_renesas_ra_tas_recovery_init(struct eth_renesas_ra_shaper *sh);
 #endif /* CONFIG_ETH_RENESAS_RA_QBV */
 
 #if defined(CONFIG_ETH_RENESAS_RA_QBV_FAST_BACKWARD_RECOVERY)
@@ -200,10 +203,30 @@ static int eth_renesas_ra_cbs_get(const struct eth_renesas_ra_shaper *sh,
 				  struct ethernet_qav_param *param);
 #endif /* CONFIG_ETH_RENESAS_RA_QAV */
 
+#if defined(CONFIG_ETH_RENESAS_RA_QBV) || defined(CONFIG_ETH_RENESAS_RA_QBU)
+static uint8_t
+eth_renesas_ra_preempt_queues_get(const struct eth_renesas_ra_shaper_zephyr_cfg *cfg);
+static uint8_t
+eth_renesas_ra_preempt_oper_queues_get(const struct eth_renesas_ra_shaper *sh,
+				       const struct eth_renesas_ra_shaper_zephyr_cfg *cfg);
+#endif /* CONFIG_ETH_RENESAS_RA_QBV || CONFIG_ETH_RENESAS_RA_QBU */
+
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+static void eth_renesas_ra_preempt_verify_start(struct eth_renesas_ra_shaper *sh);
+static void eth_renesas_ra_preempt_verify_irq_disable(struct eth_renesas_ra_shaper *sh);
+static void eth_renesas_ra_preempt_write(struct eth_renesas_ra_shaper *sh,
+					 const struct eth_renesas_ra_shaper_zephyr_cfg *cfg);
+static void eth_renesas_ra_preempt_store(struct eth_renesas_ra_shaper_zephyr_cfg *cfg,
+					 const struct ethernet_qbu_param *param);
+static int eth_renesas_ra_preempt_get(const struct eth_renesas_ra_shaper *sh,
+				      struct ethernet_qbu_param *param);
+static void eth_renesas_ra_preempt_verify_handle(struct k_work *work);
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
+
+static void eth_renesas_ra_shaper_disable(struct eth_renesas_ra_shaper *sh);
 static int eth_renesas_ra_shaper_param_check(const struct eth_renesas_ra_shaper *sh,
 					     enum ethernet_config_type type,
 					     const struct ethernet_config *config);
-static void eth_renesas_ra_shaper_disable(struct eth_renesas_ra_shaper *sh);
 static int eth_renesas_ra_shaper_write(struct eth_renesas_ra_shaper *sh,
 				       const struct eth_renesas_ra_shaper_zephyr_cfg *cfg,
 				       struct eth_renesas_ra_shaper_hw_cfg *hw_cfg);
@@ -234,21 +257,38 @@ static int eth_renesas_ra_tas_timing_get(enum phy_link_speed speed,
 }
 
 /* Maximum jitter from TAS to the PHY interface, 33.5.1.6.3 equation (9) */
-static uint32_t eth_renesas_ra_tas_jitter_calc(const struct eth_renesas_ra_tas_timing *timing)
+static uint32_t eth_renesas_ra_tas_jitter_calc(const struct eth_renesas_ra_tas_timing *timing,
+					       uint32_t preempt_jitter)
 {
-	/* TAS internal, fabric, RMAC asynchronous conversion and gPTP synchronization jitter */
+	/* TAS internal, fabric, preemption, RMAC asynchronous conversion and gPTP sync jitter */
 	uint32_t jitter = (2U * eswm_clk_period) + (timing->fabric_jitter * eswm_clk_period) +
+			  (preempt_jitter * eswm_clk_period) +
 			  (eswm_clk_period + timing->phy_tx_period) +
 			  CONFIG_ETH_RENESAS_RA_QBV_SYNC_JITTER;
 
 	return MIN(jitter, R_ETHA0_EATASHCC_TASJ_Msk);
 }
 
-/* Minimum latency from TAS to the PHY interface, preemption disabled, 33.5.1.6.3 Table 33.10 */
-static uint32_t eth_renesas_ra_tas_latency_calc(const struct eth_renesas_ra_tas_timing *timing)
+/* ETHA should be in CONFIG mode */
+static void eth_renesas_ra_tas_jitter_set(const struct eth_renesas_ra_shaper *sh,
+					  uint32_t preempt_jitter)
 {
-	return (8U * eswm_clk_period) + (10U * timing->phy_tx_period) +
-	       (ETH_TAS_FABRIC_LATENCY * eswm_clk_period);
+	struct eth_renesas_ra_tas_timing timing;
+
+	if (eth_renesas_ra_tas_timing_get(sh->link_speed, &timing) == 0) {
+		r_rmac_etha_reg(sh->channel)->EATASHCC =
+			eth_renesas_ra_tas_jitter_calc(&timing, preempt_jitter);
+	}
+}
+
+/* Minimum latency from TAS to the PHY interface, 33.5.1.6.3 Table 33.10 */
+static uint32_t eth_renesas_ra_tas_latency_calc(const struct eth_renesas_ra_tas_timing *timing,
+						bool preempt)
+{
+	/* With preemption, the fabric latency counts as jitter, 31.5.4.1 */
+	uint32_t cycles = preempt ? 3U : (8U + ETH_TAS_FABRIC_LATENCY);
+
+	return (cycles * eswm_clk_period) + (10U * timing->phy_tx_period);
 }
 
 static void eth_renesas_ra_tas_disable(R_ETHA0_Type *etha)
@@ -271,10 +311,11 @@ eth_renesas_ra_tas_row_time_get(const struct eth_renesas_ra_shaper_zephyr_cfg *c
 					    : cfg->tas.rows[row].interval;
 }
 
-/* Checks the list length, the row intervals and the time between gate state changes */
+/* Checks the list length, the row intervals, the gates and the time between gate state changes */
 static int eth_renesas_ra_tas_rows_check(const struct eth_renesas_ra_shaper_zephyr_cfg *cfg,
 					 uint32_t jitter)
 {
+	uint8_t preempt_queues = eth_renesas_ra_preempt_queues_get(cfg);
 	uint32_t gate_time_min = ETH_TAS_GATE_TIME_MIN + jitter;
 	uint32_t gate_time = 0U;
 	uint64_t total = 0U;
@@ -289,6 +330,13 @@ static int eth_renesas_ra_tas_rows_check(const struct eth_renesas_ra_shaper_zeph
 	for (uint16_t i = 0U; i < cfg->tas.len; i++) {
 		if (cfg->tas.rows[i].interval == 0U) {
 			LOG_DBG("Gate control list row %u has no interval", i);
+			return -EINVAL;
+		}
+
+		/* Preemptable queues must open together, 33.5.1.6.2 */
+		if (((cfg->tas.rows[i].gates & preempt_queues) != 0U) &&
+		    ((cfg->tas.rows[i].gates & preempt_queues) != preempt_queues)) {
+			LOG_DBG("Row %u opens only some of the preemptable queues", i);
 			return -EINVAL;
 		}
 
@@ -396,7 +444,7 @@ static int eth_renesas_ra_tas_entries_check(const struct eth_renesas_ra_shaper_z
 		const layer3_switch_tas_entry_t *entry = gate_cfg->p_tas_entry_list;
 		uint8_t num = gate_cfg->tas_entry_num;
 		uint32_t mfs = (&etha->EATMFSC0)[gate] & R_ETHA0_EATMFSC0_MFS_Msk;
-		/* minimumOpenTime, 33.5.1.6.2 equation (7) */
+		/* minimumOpenTime of express queues, 33.5.1.6.2 equation (7) */
 		uint32_t open_min =
 			(((mfs * 8U) + 160U) * timing->bit_time) + jitter + eswm_clk_period;
 		uint32_t elapsed = 0U;
@@ -452,7 +500,10 @@ static int eth_renesas_ra_tas_calc(struct eth_renesas_ra_shaper *sh,
 		return ret;
 	}
 
-	jitter = etha->EATASHCC_b.TASJ;
+	/* The schedule must also fit once preemption starts */
+	jitter = eth_renesas_ra_tas_jitter_calc(
+		&timing,
+		(eth_renesas_ra_preempt_queues_get(cfg) != 0U) ? ETH_TAS_PREEMPT_JITTER : 0U);
 
 	ret = eth_renesas_ra_tas_rows_check(cfg, jitter);
 	if (ret != 0) {
@@ -498,7 +549,8 @@ static int eth_renesas_ra_tas_start_time_set(const struct eth_renesas_ra_shaper 
 		return ret;
 	}
 
-	latency = eth_renesas_ra_tas_latency_calc(&timing);
+	latency = eth_renesas_ra_tas_latency_calc(
+		&timing, eth_renesas_ra_preempt_oper_queues_get(sh, cfg) != 0U);
 	start = cfg->tas.base_time;
 	if (start < latency) {
 		/* Whole cycles later, the phase stays the same */
@@ -620,21 +672,18 @@ static int eth_renesas_ra_tas_get(const struct eth_renesas_ra_shaper_zephyr_cfg 
 	return 0;
 }
 
-static void eth_renesas_ra_tas_recovery_init(struct eth_renesas_ra_shaper *sh,
-					     const struct device *eth_dev)
+static void eth_renesas_ra_tas_recovery_init(struct eth_renesas_ra_shaper *sh)
 {
 #if defined(CONFIG_ETH_RENESAS_RA_QBV_FAST_BACKWARD_RECOVERY)
 	if (sh->ptp_clock == NULL) {
 		return;
 	}
 
-	sh->eth_dev = eth_dev;
 	k_work_init(&sh->tas_restart_work, eth_renesas_ra_tas_restart_handle);
 	sh->clock_step_cb.handler = eth_renesas_ra_clock_step_handle;
 	ptp_clock_renesas_ra_gptp_step_callback_add(sh->ptp_clock, &sh->clock_step_cb);
 #else
 	ARG_UNUSED(sh);
-	ARG_UNUSED(eth_dev);
 #endif /* CONFIG_ETH_RENESAS_RA_QBV_FAST_BACKWARD_RECOVERY */
 }
 #endif /* CONFIG_ETH_RENESAS_RA_QBV */
@@ -942,10 +991,171 @@ static int eth_renesas_ra_cbs_get(const struct eth_renesas_ra_shaper *sh,
 }
 #endif /* CONFIG_ETH_RENESAS_RA_QAV */
 
-/*
- * Checks one TAS or CBS parameter on its own. The settings as a whole are checked when the
- * register values are calculated.
- */
+#if defined(CONFIG_ETH_RENESAS_RA_QBV) || defined(CONFIG_ETH_RENESAS_RA_QBU)
+/* Preemptable queues set by the application */
+static uint8_t eth_renesas_ra_preempt_queues_get(const struct eth_renesas_ra_shaper_zephyr_cfg *cfg)
+{
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	return cfg->preempt.enabled ? cfg->preempt.queues : 0U;
+#else
+	ARG_UNUSED(cfg);
+
+	return 0U;
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
+}
+
+/* Preemptable queues in operation */
+static uint8_t
+eth_renesas_ra_preempt_oper_queues_get(const struct eth_renesas_ra_shaper *sh,
+				       const struct eth_renesas_ra_shaper_zephyr_cfg *cfg)
+{
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	return sh->verified ? eth_renesas_ra_preempt_queues_get(cfg) : 0U;
+#else
+	ARG_UNUSED(sh);
+
+	return eth_renesas_ra_preempt_queues_get(cfg);
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
+}
+#endif /* CONFIG_ETH_RENESAS_RA_QBV || CONFIG_ETH_RENESAS_RA_QBU */
+
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+/* Starts the link verification, 34.6.1.1 */
+static void eth_renesas_ra_preempt_verify_start(struct eth_renesas_ra_shaper *sh)
+{
+	R_RMAC0_Type *rmac = r_rmac_reg(sh->channel);
+
+	rmac->MMIS0 = R_RMAC0_MMIS0_LVSS_Msk | R_RMAC0_MMIS0_VFRS_Msk;
+	rmac->MMIE0 = R_RMAC0_MMIE0_LVSE_Msk | R_RMAC0_MMIE0_VFRE_Msk;
+	rmac->MLVC = ((CONFIG_ETH_RENESAS_RA_QBU_VERIFY_TIME - 1U) << R_RMAC0_MLVC_LVT_Pos) |
+		     R_RMAC0_MLVC_PASE_Msk | R_RMAC0_MLVC_PLV_Msk;
+}
+
+static void eth_renesas_ra_preempt_verify_irq_disable(struct eth_renesas_ra_shaper *sh)
+{
+	r_rmac_reg(sh->channel)->MMID0 = R_RMAC0_MMID0_LVSD_Msk | R_RMAC0_MMID0_VFRD_Msk;
+}
+
+/* TAS and CBS are off after a change */
+static void eth_renesas_ra_preempt_write(struct eth_renesas_ra_shaper *sh,
+					 const struct eth_renesas_ra_shaper_zephyr_cfg *cfg)
+{
+	R_ETHA0_Type *etha = r_rmac_etha_reg(sh->channel);
+	uint8_t queues = eth_renesas_ra_preempt_oper_queues_get(sh, cfg);
+	uint32_t eatpec = 0U;
+
+	if (queues != 0U) {
+		eatpec = ((uint32_t)queues << R_ETHA0_EATPEC_TTQ0_Pos) |
+			 ((uint32_t)cfg->preempt.min_frag_size << R_ETHA0_EATPEC_AFS_Pos);
+	}
+
+	if (etha->EATPEC == eatpec) {
+		return;
+	}
+
+	/* The queues must drain before ETHA leaves OPERATION mode */
+	eth_renesas_ra_shaper_disable(sh);
+
+	r_rmac_phy_set_operation_mode(sh->channel, RENESAS_RA_ETHA_DISABLE_MODE);
+	r_rmac_phy_set_operation_mode(sh->channel, RENESAS_RA_ETHA_CONFIG_MODE);
+
+	etha->EATPEC = eatpec;
+#if defined(CONFIG_ETH_RENESAS_RA_QBV)
+	eth_renesas_ra_tas_jitter_set(sh, (queues != 0U) ? ETH_TAS_PREEMPT_JITTER : 0U);
+#endif /* CONFIG_ETH_RENESAS_RA_QBV */
+
+	r_rmac_phy_set_operation_mode(sh->channel, RENESAS_RA_ETHA_DISABLE_MODE);
+	r_rmac_phy_set_operation_mode(sh->channel, RENESAS_RA_ETHA_OPERATION_MODE);
+
+	/* Cleared by the mode change */
+	r_rmac_reg(sh->channel)->MLVC_b.PASE = 1U;
+}
+
+/* Stores a preemption parameter that passed eth_renesas_ra_shaper_param_check() */
+static void eth_renesas_ra_preempt_store(struct eth_renesas_ra_shaper_zephyr_cfg *cfg,
+					 const struct ethernet_qbu_param *param)
+{
+	switch (param->type) {
+	case ETHERNET_QBU_PARAM_TYPE_STATUS:
+		cfg->preempt.enabled = param->enabled;
+		break;
+	case ETHERNET_QBU_PARAM_TYPE_PREEMPTION_STATUS_TABLE:
+		for (uint8_t tc = 0U; tc < NET_TC_TX_COUNT; tc++) {
+			WRITE_BIT(cfg->preempt.queues, tc,
+				  param->frame_preempt_statuses[tc] ==
+					  ETHERNET_QBU_STATUS_PREEMPTABLE);
+		}
+		break;
+	case ETHERNET_QBR_PARAM_TYPE_ADDITIONAL_FRAGMENT_SIZE:
+		/* Both use 0 to 3 for 64 to 256 bytes */
+		cfg->preempt.min_frag_size = param->additional_fragment_size;
+		break;
+	default:
+		break;
+	}
+}
+
+static int eth_renesas_ra_preempt_get(const struct eth_renesas_ra_shaper *sh,
+				      struct ethernet_qbu_param *param)
+{
+	const struct eth_renesas_ra_shaper_zephyr_cfg *cfg = &sh->zephyr_cfg;
+
+	switch (param->type) {
+	case ETHERNET_QBU_PARAM_TYPE_STATUS:
+		param->enabled = cfg->preempt.enabled;
+		break;
+	case ETHERNET_QBU_PARAM_TYPE_PREEMPTION_STATUS_TABLE:
+		for (uint8_t tc = 0U; tc < NET_TC_TX_COUNT; tc++) {
+			param->frame_preempt_statuses[tc] =
+				((cfg->preempt.queues & BIT(tc)) != 0U)
+					? ETHERNET_QBU_STATUS_PREEMPTABLE
+					: ETHERNET_QBU_STATUS_EXPRESS;
+		}
+		break;
+	case ETHERNET_QBR_PARAM_TYPE_ADDITIONAL_FRAGMENT_SIZE:
+		param->additional_fragment_size = cfg->preempt.min_frag_size;
+		break;
+	case ETHERNET_QBR_PARAM_TYPE_LINK_PARTNER_STATUS:
+		param->link_partner_status = sh->verified;
+		break;
+	default:
+		return -ENOTSUP;
+	}
+
+	return 0;
+}
+
+static void eth_renesas_ra_preempt_verify_handle(struct k_work *work)
+{
+	struct eth_renesas_ra_shaper *sh =
+		CONTAINER_OF(work, struct eth_renesas_ra_shaper, verify_work);
+	int ret = 0;
+
+	eth_renesas_ra_link_lock(sh->eth_dev);
+
+	if (sh->link_up && (eth_renesas_ra_preempt_oper_queues_get(sh, &sh->zephyr_cfg) != 0U)) {
+		ret = eth_renesas_ra_shaper_update(sh, &sh->zephyr_cfg);
+	}
+
+	eth_renesas_ra_link_unlock(sh->eth_dev);
+
+	if (ret != 0) {
+		LOG_ERR("Preemption not started, err=%d", ret);
+	}
+}
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
+
+static void eth_renesas_ra_shaper_disable(struct eth_renesas_ra_shaper *sh)
+{
+#if defined(CONFIG_ETH_RENESAS_RA_QBV)
+	eth_renesas_ra_tas_disable(r_rmac_etha_reg(sh->channel));
+#endif /* CONFIG_ETH_RENESAS_RA_QBV */
+#if defined(CONFIG_ETH_RENESAS_RA_QAV)
+	eth_renesas_ra_cbs_disable(sh);
+#endif /* CONFIG_ETH_RENESAS_RA_QAV */
+}
+
+/* Checks one parameter on its own */
 static int eth_renesas_ra_shaper_param_check(const struct eth_renesas_ra_shaper *sh,
 					     enum ethernet_config_type type,
 					     const struct ethernet_config *config)
@@ -1022,21 +1232,23 @@ static int eth_renesas_ra_shaper_param_check(const struct eth_renesas_ra_shaper 
 		break;
 	}
 #endif /* CONFIG_ETH_RENESAS_RA_QAV */
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	case ETHERNET_CONFIG_TYPE_QBU_PARAM:
+		switch (config->qbu_param.type) {
+		case ETHERNET_QBU_PARAM_TYPE_STATUS:
+		case ETHERNET_QBU_PARAM_TYPE_PREEMPTION_STATUS_TABLE:
+		case ETHERNET_QBR_PARAM_TYPE_ADDITIONAL_FRAGMENT_SIZE:
+			break;
+		default:
+			return -ENOTSUP;
+		}
+		break;
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
 	default:
 		return -ENOTSUP;
 	}
 
 	return 0;
-}
-
-static void eth_renesas_ra_shaper_disable(struct eth_renesas_ra_shaper *sh)
-{
-#if defined(CONFIG_ETH_RENESAS_RA_QBV)
-	eth_renesas_ra_tas_disable(r_rmac_etha_reg(sh->channel));
-#endif /* CONFIG_ETH_RENESAS_RA_QBV */
-#if defined(CONFIG_ETH_RENESAS_RA_QAV)
-	eth_renesas_ra_cbs_disable(sh);
-#endif /* CONFIG_ETH_RENESAS_RA_QAV */
 }
 
 static int eth_renesas_ra_shaper_write(struct eth_renesas_ra_shaper *sh,
@@ -1045,6 +1257,9 @@ static int eth_renesas_ra_shaper_write(struct eth_renesas_ra_shaper *sh,
 {
 	int ret = 0;
 
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	eth_renesas_ra_preempt_write(sh, cfg);
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
 #if defined(CONFIG_ETH_RENESAS_RA_QBV)
 	if (cfg->tas.enabled) {
 		ret = eth_renesas_ra_tas_write(sh, cfg, &hw_cfg->tas_cfg);
@@ -1121,39 +1336,47 @@ void eth_renesas_ra_shaper_init(struct eth_renesas_ra_shaper *sh, ether_switch_c
 {
 	sh->switch_ctrl = switch_ctrl;
 	sh->channel = channel;
+	sh->eth_dev = eth_dev;
 #if defined(CONFIG_ETH_RENESAS_RA_QBV)
 	sh->ptp_clock = ptp_clock;
 	sh->ptp_timer = ptp_timer;
-	eth_renesas_ra_tas_recovery_init(sh, eth_dev);
+	eth_renesas_ra_tas_recovery_init(sh);
 #else
 	ARG_UNUSED(ptp_clock);
 	ARG_UNUSED(ptp_timer);
-	ARG_UNUSED(eth_dev);
 #endif /* CONFIG_ETH_RENESAS_RA_QBV */
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	k_work_init(&sh->verify_work, eth_renesas_ra_preempt_verify_handle);
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
 }
 
 void eth_renesas_ra_shaper_link_config(struct eth_renesas_ra_shaper *sh, enum phy_link_speed speed)
 {
-#if defined(CONFIG_ETH_RENESAS_RA_QBV)
-	struct eth_renesas_ra_tas_timing timing;
-
-	if (eth_renesas_ra_tas_timing_get(speed, &timing) == 0) {
-		r_rmac_etha_reg(sh->channel)->EATASHCC = eth_renesas_ra_tas_jitter_calc(&timing);
-	}
-#endif /* CONFIG_ETH_RENESAS_RA_QBV */
-
 	sh->link_speed = speed;
+
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	sh->verified = false;
+	/* All queues express */
+	r_rmac_etha_reg(sh->channel)->EATPEC = 0U;
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
+#if defined(CONFIG_ETH_RENESAS_RA_QBV)
+	eth_renesas_ra_tas_jitter_set(sh, 0U);
+#endif /* CONFIG_ETH_RENESAS_RA_QBV */
 }
 
 void eth_renesas_ra_shaper_link_up(struct eth_renesas_ra_shaper *sh)
 {
 	int ret;
 
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	eth_renesas_ra_preempt_verify_start(sh);
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
+
 	sh->link_up = true;
 
 	ret = eth_renesas_ra_shaper_update(sh, &sh->zephyr_cfg);
 	if (ret != 0) {
-		LOG_ERR("TAS and CBS disabled, settings do not fit the link, err=%d", ret);
+		LOG_ERR("Shapers disabled, settings do not fit the link, err=%d", ret);
 		eth_renesas_ra_shaper_disable(sh);
 	}
 }
@@ -1161,6 +1384,10 @@ void eth_renesas_ra_shaper_link_up(struct eth_renesas_ra_shaper *sh)
 void eth_renesas_ra_shaper_link_down(struct eth_renesas_ra_shaper *sh)
 {
 	sh->link_up = false;
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	eth_renesas_ra_preempt_verify_irq_disable(sh);
+	sh->verified = false;
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
 }
 
 enum ethernet_hw_caps eth_renesas_ra_shaper_caps_get(const struct eth_renesas_ra_shaper *sh)
@@ -1177,6 +1404,9 @@ enum ethernet_hw_caps eth_renesas_ra_shaper_caps_get(const struct eth_renesas_ra
 #if defined(CONFIG_ETH_RENESAS_RA_QAV)
 	caps |= ETHERNET_QAV | ETHERNET_PRIORITY_QUEUES;
 #endif /* CONFIG_ETH_RENESAS_RA_QAV */
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	caps |= ETHERNET_QBU;
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
 
 	return caps;
 }
@@ -1206,6 +1436,11 @@ int eth_renesas_ra_shaper_set_config(struct eth_renesas_ra_shaper *sh,
 		eth_renesas_ra_cbs_store(&cfg, &config->qav_param);
 		break;
 #endif /* CONFIG_ETH_RENESAS_RA_QAV */
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	case ETHERNET_CONFIG_TYPE_QBU_PARAM:
+		eth_renesas_ra_preempt_store(&cfg, &config->qbu_param);
+		break;
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
 	default:
 		break;
 	}
@@ -1236,9 +1471,33 @@ int eth_renesas_ra_shaper_get_config(const struct eth_renesas_ra_shaper *sh,
 		ret = 0;
 		break;
 #endif /* CONFIG_ETH_RENESAS_RA_QAV */
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	case ETHERNET_CONFIG_TYPE_QBU_PARAM:
+		ret = eth_renesas_ra_preempt_get(sh, &config->qbu_param);
+		break;
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
 	default:
 		break;
 	}
 
 	return ret;
 }
+
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+/* A verify frame from the link partner also shows that it supports preemption */
+void eth_renesas_ra_shaper_verify_isr(const void *arg)
+{
+	struct eth_renesas_ra_shaper *sh = (struct eth_renesas_ra_shaper *)arg;
+	R_RMAC0_Type *rmac = r_rmac_reg(sh->channel);
+	uint32_t status = rmac->MMIS0 & (R_RMAC0_MMIS0_LVSS_Msk | R_RMAC0_MMIS0_VFRS_Msk);
+
+	rmac->MMIS0 = status;
+	R_BSP_IrqStatusClear(R_FSP_CurrentIrqGet());
+
+	if (status != 0U) {
+		eth_renesas_ra_preempt_verify_irq_disable(sh);
+		sh->verified = true;
+		(void)k_work_submit(&sh->verify_work);
+	}
+}
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */

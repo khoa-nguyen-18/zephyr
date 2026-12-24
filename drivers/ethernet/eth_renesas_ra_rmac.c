@@ -154,6 +154,9 @@ struct eth_renesas_ra_config {
 	/* gPTP timer number of ptp_clock */
 	uint8_t ptp_timer;
 #endif /* CONFIG_ETH_RENESAS_RA_PTP */
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	void (*easi_irq_init)(void);
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
 };
 
 #if defined(CONFIG_ETH_RENESAS_RA_PTP)
@@ -1393,6 +1396,9 @@ static int renesas_ra_eth_init(const struct device *dev)
 		COND_CODE_1(CONFIG_ETH_RENESAS_RA_PTP, (config->ptp_clock), (NULL)),
 		COND_CODE_1(CONFIG_ETH_RENESAS_RA_PTP, (config->ptp_timer), (0U)), dev);
 #endif /* CONFIG_ETH_RENESAS_RA_SHAPER */
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+	config->easi_irq_init();
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
 #if defined(CONFIG_ETH_RENESAS_RA_USE_HW_WRITEBACK)
 	k_sem_init(&data->tx_sem, 0, 1);
 #endif
@@ -1654,6 +1660,26 @@ BUILD_ASSERT(sizeof(layer3_switch_rx_descriptor_t) == ETH_RX_DESC_SIZE,
 #define ETH_RENESAS_RA_DATA_BUF_PROP_DECLARE(n)                                                    \
 	.tx_buf_header = eth##n##_tx_buf_header, .tx_buf_idx = 0, .tx_buf_num = ETH_TX_BUF_NUM(n)
 
+#if defined(CONFIG_ETH_RENESAS_RA_QBU)
+/* The link verification needs the ETHA status interrupt of the port */
+#define ETH_EASI_NAME(n) UTIL_CAT(easi, DT_INST_PROP(n, channel))
+
+#define ETH_EASI_IRQ_DEFINE(n)                                                                     \
+	BUILD_ASSERT(DT_IRQ_HAS_NAME(DT_INST_PARENT(n), ETH_EASI_NAME(n)),                         \
+		     "Frame preemption needs the easi0 or easi1 interrupt of the port in the "     \
+		     "ESWM node");                                                                 \
+	static void eth##n##_easi_irq_init(void)                                                   \
+	{                                                                                          \
+		R_ICU->IELSR_b[DT_IRQ_BY_NAME(DT_INST_PARENT(n), ETH_EASI_NAME(n), irq)].IELS =    \
+			UTIL_CAT(ELC_EVENT_ETHER_EASI, DT_INST_PROP(n, channel));                  \
+		IRQ_CONNECT(DT_IRQ_BY_NAME(DT_INST_PARENT(n), ETH_EASI_NAME(n), irq),              \
+			    DT_IRQ_BY_NAME(DT_INST_PARENT(n), ETH_EASI_NAME(n), priority),         \
+			    eth_renesas_ra_shaper_verify_isr,                                      \
+			    &eth##n##_renesas_ra_data.shaper, 0);                                  \
+		irq_enable(DT_IRQ_BY_NAME(DT_INST_PARENT(n), ETH_EASI_NAME(n), irq));              \
+	}
+#endif /* CONFIG_ETH_RENESAS_RA_QBU */
+
 #define ETH_RENESAS_RA_INIT(n)                                                                     \
 	BUILD_ASSERT(DT_INST_PROP(n, channel) <= BSP_FEATURE_ETHER_NUM_CHANNELS);                  \
 	BUILD_ASSERT(                                                                              \
@@ -1717,6 +1743,7 @@ BUILD_ASSERT(sizeof(layer3_switch_rx_descriptor_t) == ETH_RX_DESC_SIZE,
 				.p_extend = &eth##n##_ext_cfg,                                     \
 			},                                                                         \
 		ETH_RENESAS_RA_DATA_BUF_PROP_DECLARE(n)};                                          \
+	IF_ENABLED(CONFIG_ETH_RENESAS_RA_QBU, (ETH_EASI_IRQ_DEFINE(n)))                            \
 	static struct eth_renesas_ra_config eth##n##_renesas_ra_config = {                         \
 		.mcfg = NET_ETH_MAC_DT_INST_CONFIG_INIT(n),                                        \
 		.phy_conn_type = DT_INST_ENUM_IDX(n, phy_connection_type),                         \
@@ -1725,6 +1752,8 @@ BUILD_ASSERT(sizeof(layer3_switch_rx_descriptor_t) == ETH_RX_DESC_SIZE,
 		IF_ENABLED(CONFIG_ETH_RENESAS_RA_PTP,                                              \
 			   (.ptp_clock = ETH_PTP_CLOCK_DEV(n),                                     \
 			    .ptp_timer = ETH_NODE_PTP_TIMER(DT_DRV_INST(n)),))                     \
+		IF_ENABLED(CONFIG_ETH_RENESAS_RA_QBU,                                              \
+			   (.easi_irq_init = eth##n##_easi_irq_init,))                             \
 	};                                                                                         \
 	ETH_NET_DEVICE_DT_INST_DEFINE(n, renesas_ra_eth_init, NULL, &eth##n##_renesas_ra_data,     \
 				      &eth##n##_renesas_ra_config, CONFIG_ETH_INIT_PRIORITY,       \

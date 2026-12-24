@@ -46,6 +46,18 @@ static inline R_ETHA0_Type *r_rmac_etha_reg(uint8_t channel)
 }
 
 /**
+ * @brief Get the RMAC registers of a port.
+ *
+ * @param[in] channel RMAC channel number.
+ *
+ * @return RMAC registers of the port.
+ */
+static inline R_RMAC0_Type *r_rmac_reg(uint8_t channel)
+{
+	return (R_RMAC0_Type *)(R_RMAC0_BASE + (RENESAS_RA_ETHA_REG_SIZE * channel));
+}
+
+/**
  * @brief Get the current PHY operation mode.
  *
  * @param[in] p_instance_ctrl Pointer to RMAC PHY instance control structure.

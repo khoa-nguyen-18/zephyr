@@ -15,6 +15,7 @@ properties:
     description: |
       "gwdi": GWCA data interrupt, required.
       "tsdi0", "tsdi1": timestamp data interrupts of gPTP timers 0 and 1.
+      "easi0", "easi1": status interrupts of Ethernet ports 0 and 1.
 
   clocks:
     required: true

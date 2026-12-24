@@ -140,8 +140,25 @@ config ETH_RENESAS_RA_QAV
 	help
 	  Enable CBS support in software.
 
+config ETH_RENESAS_RA_QBU
+	bool "Frame preemption (802.1Qbu)"
+	depends on NET_L2_ETHERNET_MGMT
+	depends on NET_TC_TX_COUNT > 0
+	help
+	  Enable frame preemption support in software. Preemptable frames are
+	  sent only if the link partner supports preemption.
+	  Needs the easi0 or easi1 interrupt of the port in the ESWM node.
+
+config ETH_RENESAS_RA_QBU_VERIFY_TIME
+	int "Link verification interval in milliseconds"
+	default 10
+	range 1 128
+	depends on ETH_RENESAS_RA_QBU
+	help
+	  Time between the three verify frames sent at link up.
+
 config ETH_RENESAS_RA_SHAPER
 	bool
-	default y if ETH_RENESAS_RA_QBV || ETH_RENESAS_RA_QAV
+	default y if ETH_RENESAS_RA_QBV || ETH_RENESAS_RA_QAV || ETH_RENESAS_RA_QBU
 
 endif
